@@ -166,6 +166,7 @@ type SysDB struct {
 	notifierDone         chan struct{}   // closed when the notifier loop has made its final push
 
 	notificationCoalesceInterval time.Duration
+	callTimeout                  time.Duration
 
 	logger               *slog.Logger
 	encodeScheduledInput func(ctx context.Context, scheduledTime time.Time, scheduleContext json.RawMessage) (*string, string, error)
@@ -868,6 +869,8 @@ type NewSystemDatabaseInput struct {
 	ConnectionAppName            string
 	StartupTimeout               time.Duration
 	NotificationCoalesceInterval time.Duration
+	// CallTimeout bounds each runtime call; zero means DefaultCallTimeout.
+	CallTimeout time.Duration
 	// EncodeScheduledInput serializes the input of a schedule-created workflow
 	// (backfill/trigger). Injected by the caller to keep serialization concerns
 	// out of the system database.
@@ -928,7 +931,7 @@ func NewSystemDatabase(ctx context.Context, inputs NewSystemDatabaseInput) (Syst
 
 	// Dispatch sqlite first
 	if customSqliteDB != nil {
-		systemDB, err := newSqliteSystemDatabase(inputs.EncodeScheduledInput, ctx, databaseURL, databaseSchema, customSqliteDB, logger, inputs.AppName)
+		systemDB, err := newSqliteSystemDatabase(inputs.EncodeScheduledInput, ctx, databaseURL, databaseSchema, customSqliteDB, logger, inputs.AppName, inputs.CallTimeout)
 		if err != nil {
 			return nil, startupError(ctx, inputs.StartupTimeout, "initializing the SQLite system database", nil, err)
 		}
@@ -940,7 +943,7 @@ func NewSystemDatabase(ctx context.Context, inputs NewSystemDatabaseInput) (Syst
 			return nil, err
 		}
 		if dialectName == DialectSQLite {
-			systemDB, err := newSqliteSystemDatabase(inputs.EncodeScheduledInput, ctx, databaseURL, databaseSchema, nil, logger, inputs.AppName)
+			systemDB, err := newSqliteSystemDatabase(inputs.EncodeScheduledInput, ctx, databaseURL, databaseSchema, nil, logger, inputs.AppName, inputs.CallTimeout)
 			if err != nil {
 				return nil, startupError(ctx, inputs.StartupTimeout, "initializing the SQLite system database", nil, err)
 			}
@@ -1082,6 +1085,7 @@ func NewSystemDatabase(ctx context.Context, inputs NewSystemDatabaseInput) (Syst
 		EventNotifier:                newNotifyRegistry(_DBOS_WORKFLOW_EVENTS_CHANNEL, push),
 		streamNotifier:               newNotifyRegistry(_DBOS_STREAMS_CHANNEL, push),
 		notificationCoalesceInterval: coalesceInterval,
+		callTimeout:                  inputs.CallTimeout,
 		encodeScheduledInput:         inputs.EncodeScheduledInput,
 		notificationLoopDone:         make(chan struct{}),
 		logger:                       logger.With("service", "system_database"),
@@ -3010,12 +3014,15 @@ func (s *SysDB) AwaitWorkflowResult(ctx context.Context, workflowID string, poll
 		default:
 		}
 
-		row := s.pool.QueryRow(ctx, query, workflowID)
 		var outputString *string
 		var errorStr *string
 		var attempts int
 		var serialization *string
-		err := row.Scan(&status, &outputString, &errorStr, &attempts, &serialization)
+		// Each poll gets its own call timeout; a poll that times out returns
+		// ErrCallTimeout, and the caller's Retry polls again on a new connection.
+		err := WithCallTimeout(ctx, s.callTimeout, func(ctx context.Context) error {
+			return s.pool.QueryRow(ctx, query, workflowID).Scan(&status, &outputString, &errorStr, &attempts, &serialization)
+		})
 		if err != nil {
 			if err == pgx.ErrNoRows {
 				if failIfMissing {
@@ -4065,8 +4072,11 @@ func (s *SysDB) notificationListenerLoop(ctx context.Context) {
 
 	s.logger.Debug("DBOS: Starting notification listener loop")
 
+	// The LISTEN setup is bounded like any other call. The wait for a
+	// notification is not: the connection has nothing in flight while it waits,
+	// so TCP keepalive (on by default in Go's dialer) finds a dead peer.
 	poolConn, err := RetryWithResult(ctx, func() (*pgxpool.Conn, error) {
-		return acquire(ctx)
+		return WithCallTimeoutResult(ctx, s.callTimeout, acquire)
 	}, WithRetrierLogger(s.logger))
 	if err != nil {
 		s.logger.Error("Failed to acquire listener connection", "error", err)
@@ -4095,7 +4105,7 @@ func (s *SysDB) notificationListenerLoop(ctx context.Context) {
 						s.logger.Debug("Notification listener exiting (context canceled)", "cause", context.Cause(ctx), "error", err)
 						return
 					}
-					poolConn, err = acquire(ctx)
+					poolConn, err = WithCallTimeoutResult(ctx, s.callTimeout, acquire)
 					if err == nil {
 						retryAttempt = 0
 						break
@@ -6982,12 +6992,14 @@ func Retry(ctx context.Context, fn func() error, options ...RetryOption) error {
 	// maxRetries budget is spent. runs is the number of completed runs, so
 	// runs > maxRetries means the last allowed run has just failed.
 	decide := func(err error, runs int) (bool, error) {
-		retryable := false
+		// A call that ran past its call timeout is a broken connection on every
+		// dialect.
+		retryable := errors.Is(err, ErrCallTimeout)
 		for _, cond := range config.retryConditionChain {
-			if cond(err, config.logger) {
-				retryable = true
+			if retryable {
 				break
 			}
+			retryable = cond(err, config.logger)
 		}
 		if !retryable {
 			if config.logger != nil {
@@ -7002,13 +7014,20 @@ func Retry(ctx context.Context, fn func() error, options ...RetryOption) error {
 	}
 
 	onRetry := func(err error, runs int, delay time.Duration) {
-		if config.logger != nil {
-			config.logger.Debug("Retrying operation",
-				"attempt", runs,
-				"max_retries", config.maxRetries,
-				"delay", delay,
-				"error", err)
+		if config.logger == nil {
+			return
 		}
+		// A call timeout means a connection stopped answering, which operators
+		// need to see; other retries are routine.
+		level := slog.LevelDebug
+		if errors.Is(err, ErrCallTimeout) {
+			level = slog.LevelWarn
+		}
+		config.logger.Log(ctx, level, "Retrying operation",
+			"attempt", runs,
+			"max_retries", config.maxRetries,
+			"delay", delay,
+			"error", err)
 	}
 
 	onCancel := func() error {

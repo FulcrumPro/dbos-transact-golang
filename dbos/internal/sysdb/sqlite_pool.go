@@ -135,6 +135,7 @@ func newSqliteSystemDatabase(encodeScheduledInput func(context.Context, time.Tim
 	customDB *sql.DB,
 	logger *slog.Logger,
 	appName string,
+	callTimeout time.Duration,
 ) (SystemDatabase, error) {
 	// The driver is required even with a custom handle: error classification
 	// (retryable/contention/constraint) needs its ErrorCode extractor.
@@ -187,6 +188,7 @@ func newSqliteSystemDatabase(encodeScheduledInput func(context.Context, time.Tim
 		logger:               logger.With("service", "system_database"),
 		schema:               databaseSchema,
 		encodeScheduledInput: encodeScheduledInput,
+		callTimeout:          callTimeout,
 	}, nil
 }
 

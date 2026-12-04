@@ -271,8 +271,10 @@ func (s *SysDB) flushNotifications(ctx context.Context) {
 		}
 		// Batch pg_notify calls for all payloads.
 		if err := Retry(ctx, func() error {
-			_, err := s.pool.Exec(ctx, `SELECT pg_notify($1, p) FROM unnest($2::text[]) AS p`, registry.channel, payloads)
-			return err
+			return WithCallTimeout(ctx, s.callTimeout, func(ctx context.Context) error {
+				_, err := s.pool.Exec(ctx, `SELECT pg_notify($1, p) FROM unnest($2::text[]) AS p`, registry.channel, payloads)
+				return err
+			})
 		}, WithRetrierLogger(s.logger)); err != nil {
 			// For non transient DB connection errors, drop the batch rather than requeue it.
 			// Waiters make progress on their fallback poll.

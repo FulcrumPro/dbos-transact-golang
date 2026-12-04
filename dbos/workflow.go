@@ -1500,12 +1500,12 @@ func (c *dbosContext) RunWorkflow(_ Context, fn WorkflowFunc, input any, opts ..
 	ownerXID := uuid.New().String()
 
 	// Init status and record child workflow relationship in a single transaction
-	insertWorkflowStatusTx := func() error {
-		tx, err := c.systemDB.Pool().BeginTx(uncancellableCtx, TxOptions{})
+	insertWorkflowStatus := func(callCtx context.Context) error {
+		tx, err := c.systemDB.Pool().BeginTx(callCtx, TxOptions{})
 		if err != nil {
 			return models.NewWorkflowExecutionError(workflowID, fmt.Errorf("failed to begin transaction: %w", err))
 		}
-		defer tx.Rollback(uncancellableCtx) // Rollback if not committed
+		defer tx.Rollback(callCtx) // Rollback if not committed
 
 		// Insert workflow status with transaction
 		insertInput := sysdb.InsertWorkflowStatusDBInput{
@@ -1521,7 +1521,7 @@ func (c *dbosContext) RunWorkflow(_ Context, fn WorkflowFunc, input any, opts ..
 				models.NewRunOnceWorkflowError(workflowID, "run-once workflow enqueued without the run-once marker"),
 				workflowStatus.Serialization)
 		}
-		insertStatusResult, err = c.systemDB.InsertWorkflowStatus(uncancellableCtx, insertInput)
+		insertStatusResult, err = c.systemDB.InsertWorkflowStatus(callCtx, insertInput)
 		if err != nil {
 			// Silence dedup error under return-existing policy.
 			if !(returnExisting && errors.Is(err, ErrQueueDeduplicated)) {
@@ -1542,7 +1542,7 @@ func (c *dbosContext) RunWorkflow(_ Context, fn WorkflowFunc, input any, opts ..
 				StartedAt:        childStartTime,
 				Tx:               tx,
 			}
-			err = c.systemDB.RecordChildWorkflow(uncancellableCtx, childInput)
+			err = c.systemDB.RecordChildWorkflow(callCtx, childInput)
 			if err != nil {
 				c.logger.Error("failed to record child workflow", "error", err, "parent_workflow_id", parentWorkflowState.workflowID, "child_workflow_id", workflowID)
 				return models.NewWorkflowExecutionError(parentWorkflowState.workflowID, fmt.Errorf("recording child workflow: %w", err))
@@ -1567,7 +1567,7 @@ func (c *dbosContext) RunWorkflow(_ Context, fn WorkflowFunc, input any, opts ..
 		}
 		if shouldSkip {
 			// Commit the transaction to update the number of attempts and/or enact the enqueue
-			if err := tx.Commit(uncancellableCtx); err != nil {
+			if err := tx.Commit(callCtx); err != nil {
 				return models.NewWorkflowExecutionError(workflowID, fmt.Errorf("failed to commit transaction: %w", err))
 			}
 			earlyReturnPollingHandle = newWorkflowPollingHandle[any](uncancellableCtx, workflowStatus.ID)
@@ -1575,11 +1575,14 @@ func (c *dbosContext) RunWorkflow(_ Context, fn WorkflowFunc, input any, opts ..
 		}
 
 		// Commit the transaction. This must happen before we start the goroutine to ensure the workflow is found by steps in the database
-		if err := tx.Commit(uncancellableCtx); err != nil {
+		if err := tx.Commit(callCtx); err != nil {
 			return models.NewWorkflowExecutionError(workflowID, fmt.Errorf("failed to commit transaction: %w", err))
 		}
 
 		return nil
+	}
+	insertWorkflowStatusTx := func() error {
+		return sysdb.WithCallTimeout(uncancellableCtx, c.config.SystemDBCallTimeout, insertWorkflowStatus)
 	}
 
 	for {
@@ -1657,8 +1660,10 @@ func (c *dbosContext) RunWorkflow(_ Context, fn WorkflowFunc, input any, opts ..
 		}
 		c.logger.Info("Cancelling workflow", "workflow_id", workflowID)
 		err := sysdb.Retry(c, func() error {
-			_, err := c.systemDB.CancelWorkflows(uncancellableCtx, sysdb.CancelWorkflowsDBInput{WorkflowIDs: []string{workflowID}})
-			return err
+			return sysdb.WithCallTimeout(uncancellableCtx, c.config.SystemDBCallTimeout, func(callCtx context.Context) error {
+				_, err := c.systemDB.CancelWorkflows(callCtx, sysdb.CancelWorkflowsDBInput{WorkflowIDs: []string{workflowID}})
+				return err
+			})
 		}, sysdb.WithRetrierLogger(c.logger))
 		if err != nil {
 			c.logger.Error("Failed to cancel workflow", "error", err)
@@ -1844,11 +1849,13 @@ func (c *dbosContext) RunWorkflow(_ Context, fn WorkflowFunc, input any, opts ..
 			// marking it PENDING. But a stale activeID entry would prevent the workflow from running.
 			removeActive()
 			recorded, recordErr := sysdb.RetryWithResult(c, func() (bool, error) {
-				return c.systemDB.UpdateWorkflowOutcome(uncancellableCtx, sysdb.UpdateWorkflowOutcomeDBInput{
-					WorkflowID: workflowID,
-					Status:     status,
-					ErrStr:     serializedErr,
-					Output:     encodedOutput,
+				return sysdb.WithCallTimeoutResult(uncancellableCtx, c.config.SystemDBCallTimeout, func(callCtx context.Context) (bool, error) {
+					return c.systemDB.UpdateWorkflowOutcome(callCtx, sysdb.UpdateWorkflowOutcomeDBInput{
+						WorkflowID: workflowID,
+						Status:     status,
+						ErrStr:     serializedErr,
+						Output:     encodedOutput,
+					})
 				})
 			}, sysdb.WithRetrierLogger(c.logger))
 			if recordErr != nil {
@@ -2189,21 +2196,25 @@ func (c *dbosContext) Enqueue(_ Client, queueName, workflowName string, input an
 				return c.insertEnqueuedWorkflow(ctx, tx, status, queueName, params, returnExisting)
 			}, WithStepName("DBOS.enqueue"), withChildWorkflowIDOutput())
 		} else {
-			enqueuedID, err = func() (string, error) {
-				tx, err := c.systemDB.Pool().BeginTx(uncancellableCtx, TxOptions{})
-				if err != nil {
-					return "", models.NewWorkflowExecutionError(workflowID, fmt.Errorf("failed to begin transaction: %w", err))
-				}
-				defer tx.Rollback(uncancellableCtx)
-				enqueuedID, err := c.insertEnqueuedWorkflow(uncancellableCtx, tx, status, queueName, params, returnExisting)
-				if err != nil {
-					return enqueuedID, err
-				}
-				if err := tx.Commit(uncancellableCtx); err != nil {
-					return "", fmt.Errorf("failed to commit transaction: %w", err)
-				}
-				return enqueuedID, nil
-			}()
+			// A retry after a commit whose acknowledgement was lost finds the
+			// row by its workflow ID and returns it.
+			enqueuedID, err = sysdb.RetryWithResult(c, func() (string, error) {
+				return sysdb.WithCallTimeoutResult(uncancellableCtx, c.config.SystemDBCallTimeout, func(callCtx context.Context) (string, error) {
+					tx, err := c.systemDB.Pool().BeginTx(callCtx, TxOptions{})
+					if err != nil {
+						return "", models.NewWorkflowExecutionError(workflowID, fmt.Errorf("failed to begin transaction: %w", err))
+					}
+					defer tx.Rollback(callCtx)
+					enqueuedID, err := c.insertEnqueuedWorkflow(callCtx, tx, status, queueName, params, returnExisting)
+					if err != nil {
+						return enqueuedID, err
+					}
+					if err := tx.Commit(callCtx); err != nil {
+						return "", fmt.Errorf("failed to commit transaction: %w", err)
+					}
+					return enqueuedID, nil
+				})
+			}, sysdb.WithRetrierLogger(c.logger))
 		}
 		if err != nil {
 			if returnExisting && errors.Is(err, ErrQueueDeduplicated) {
