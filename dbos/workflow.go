@@ -2196,21 +2196,25 @@ func (c *dbosContext) Enqueue(_ Client, queueName, workflowName string, input an
 				return c.insertEnqueuedWorkflow(ctx, tx, status, queueName, params, returnExisting)
 			}, WithStepName("DBOS.enqueue"), withChildWorkflowIDOutput())
 		} else {
-			enqueuedID, err = sysdb.WithCallTimeoutResult(uncancellableCtx, c.config.SystemDBCallTimeout, func(callCtx context.Context) (string, error) {
-				tx, err := c.systemDB.Pool().BeginTx(callCtx, TxOptions{})
-				if err != nil {
-					return "", models.NewWorkflowExecutionError(workflowID, fmt.Errorf("failed to begin transaction: %w", err))
-				}
-				defer tx.Rollback(callCtx)
-				enqueuedID, err := c.insertEnqueuedWorkflow(callCtx, tx, status, queueName, params, returnExisting)
-				if err != nil {
-					return enqueuedID, err
-				}
-				if err := tx.Commit(callCtx); err != nil {
-					return "", fmt.Errorf("failed to commit transaction: %w", err)
-				}
-				return enqueuedID, nil
-			})
+			// A retry after a commit whose acknowledgement was lost finds the
+			// row by its workflow ID and returns it.
+			enqueuedID, err = sysdb.RetryWithResult(c, func() (string, error) {
+				return sysdb.WithCallTimeoutResult(uncancellableCtx, c.config.SystemDBCallTimeout, func(callCtx context.Context) (string, error) {
+					tx, err := c.systemDB.Pool().BeginTx(callCtx, TxOptions{})
+					if err != nil {
+						return "", models.NewWorkflowExecutionError(workflowID, fmt.Errorf("failed to begin transaction: %w", err))
+					}
+					defer tx.Rollback(callCtx)
+					enqueuedID, err := c.insertEnqueuedWorkflow(callCtx, tx, status, queueName, params, returnExisting)
+					if err != nil {
+						return enqueuedID, err
+					}
+					if err := tx.Commit(callCtx); err != nil {
+						return "", fmt.Errorf("failed to commit transaction: %w", err)
+					}
+					return enqueuedID, nil
+				})
+			}, sysdb.WithRetrierLogger(c.logger))
 		}
 		if err != nil {
 			if returnExisting && errors.Is(err, ErrQueueDeduplicated) {

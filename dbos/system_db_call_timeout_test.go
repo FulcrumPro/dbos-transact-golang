@@ -194,10 +194,11 @@ func TestQueueRunnerRecoversFromStalledConnections(t *testing.T) {
 }
 
 // The enqueuer (an API process that enqueues and awaits without launching)
-// reaches the database through the proxy. When its connections stall after the
-// enqueue, the result poll must fail at its call timeout and poll again on a new
-// connection, instead of blocking until the caller's own timeout.
-func TestResultPollRecoversFromStalledConnections(t *testing.T) {
+// reaches the database through the proxy. When its connections stall, the
+// result poll and the next enqueue must each fail at the call timeout and run
+// again on a new connection, instead of blocking until the caller's own
+// timeout or failing.
+func TestEnqueuerRecoversFromStalledConnections(t *testing.T) {
 	proxy, databaseURL := newProxyToTestDatabase(t)
 
 	worker := setupDBOS(t, setupDBOSOptions{databaseURL: databaseURL})
@@ -226,4 +227,14 @@ func TestResultPollRecoversFromStalledConnections(t *testing.T) {
 	require.NoError(t, err, "the result poll did not get past %d stalled connections", stalled)
 	assert.Equal(t, "done render", got)
 	t.Logf("%d connections stalled; the result arrived after %s", stalled, time.Since(start))
+
+	// Stall the connections the poll moved to, then enqueue on one of them.
+	stalled = proxy.stallOpenConnections()
+	start = time.Now()
+	handle, err = Enqueue[string](enqueuer, queue.GetName(), "StalledPollWorkflow", "second render")
+	require.NoError(t, err, "the enqueue did not get past %d stalled connections", stalled)
+	got, err = handle.GetResult(WithHandleTimeout(30*time.Second), WithHandlePollingInterval(100*time.Millisecond))
+	require.NoError(t, err)
+	assert.Equal(t, "done second render", got)
+	t.Logf("%d connections stalled; the second render was enqueued and awaited in %s", stalled, time.Since(start))
 }

@@ -364,13 +364,14 @@ func (c *dbosContext) maybeAutomaticBackfill(sched *WorkflowSchedule) {
 		return
 	}
 	c.logger.Info("performing automatic backfill", "schedule", sched.ScheduleName, "start", start, "end", end)
+	// The backfill inserts every missed tick in one transaction, so its length
+	// grows with the outage. A call timeout would roll back a long backfill on
+	// every attempt and retry it forever.
 	if _, err := sysdb.RetryWithResult(c, func() ([]string, error) {
-		return sysdb.WithCallTimeoutResult(c, c.config.SystemDBCallTimeout, func(callCtx context.Context) ([]string, error) {
-			return c.systemDB.BackfillSchedule(callCtx, sysdb.BackfillScheduleDBInput{
-				ScheduleName: sched.ScheduleName,
-				StartTime:    start,
-				EndTime:      end,
-			})
+		return c.systemDB.BackfillSchedule(c, sysdb.BackfillScheduleDBInput{
+			ScheduleName: sched.ScheduleName,
+			StartTime:    start,
+			EndTime:      end,
 		})
 	}, sysdb.WithRetrierLogger(c.logger)); err != nil {
 		c.logger.Error("automatic backfill failed", "schedule", sched.ScheduleName, "error", err)
