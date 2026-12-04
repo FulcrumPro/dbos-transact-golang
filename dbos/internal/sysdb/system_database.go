@@ -7014,13 +7014,20 @@ func Retry(ctx context.Context, fn func() error, options ...RetryOption) error {
 	}
 
 	onRetry := func(err error, runs int, delay time.Duration) {
-		if config.logger != nil {
-			config.logger.Debug("Retrying operation",
-				"attempt", runs,
-				"max_retries", config.maxRetries,
-				"delay", delay,
-				"error", err)
+		if config.logger == nil {
+			return
 		}
+		// A call timeout means a connection stopped answering, which operators
+		// need to see; other retries are routine.
+		level := slog.LevelDebug
+		if errors.Is(err, ErrCallTimeout) {
+			level = slog.LevelWarn
+		}
+		config.logger.Log(ctx, level, "Retrying operation",
+			"attempt", runs,
+			"max_retries", config.maxRetries,
+			"delay", delay,
+			"error", err)
 	}
 
 	onCancel := func() error {

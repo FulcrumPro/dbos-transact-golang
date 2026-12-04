@@ -1,8 +1,11 @@
 package sysdb
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"log/slog"
+	"strings"
 	"testing"
 	"time"
 )
@@ -40,8 +43,11 @@ func TestWithCallTimeoutErrors(t *testing.T) {
 }
 
 // Retry treats a call timeout as a broken connection: it runs the call again
-// instead of returning, as it does for any other context.DeadlineExceeded.
+// instead of returning, as it does for any other context.DeadlineExceeded, and
+// logs the retry as a warning.
 func TestRetryRunsATimedOutCallAgain(t *testing.T) {
+	var logs bytes.Buffer
+	logger := slog.New(slog.NewTextHandler(&logs, &slog.HandlerOptions{Level: slog.LevelDebug}))
 	calls := 0
 	err := Retry(context.Background(), func() error {
 		calls++
@@ -49,9 +55,12 @@ func TestRetryRunsATimedOutCallAgain(t *testing.T) {
 			return WithCallTimeout(context.Background(), time.Millisecond, hangUntilDone)
 		}
 		return nil
-	})
+	}, WithRetrierLogger(logger))
 	if err != nil || calls != 2 {
 		t.Fatalf("want success on the second call, got %v after %d calls", err, calls)
+	}
+	if !strings.Contains(logs.String(), `level=WARN msg="Retrying operation"`) {
+		t.Fatalf("want a warning for the timed-out call, got logs:\n%s", logs.String())
 	}
 
 	calls = 0
