@@ -584,7 +584,9 @@ func (qr *queueRunner) run(ctx *dbosContext) {
 		}
 		// Transition any DELAYED workflows whose delay has expired to ENQUEUED.
 		if err := sysdb.Retry(ctx, func() error {
-			return ctx.systemDB.TransitionDelayedWorkflows(ctx)
+			return sysdb.WithCallTimeout(ctx, ctx.config.SystemDBCallTimeout, func(callCtx context.Context) error {
+				return ctx.systemDB.TransitionDelayedWorkflows(callCtx)
+			})
 		}, sysdb.WithRetrierLogger(qr.logger)); err != nil {
 			qr.logger.Warn("Exception transitioning delayed workflows", "error", err)
 		}
@@ -641,7 +643,9 @@ func (qr *queueRunner) queuesToListen(ctx *dbosContext) map[string]workflowQueue
 	current[models.InternalQueueName] = qr.internalQueue
 
 	dbQueueCfgs, err := sysdb.RetryWithResult(ctx, func() ([]models.QueueConfig, error) {
-		return ctx.systemDB.ListQueues(ctx, nil)
+		return sysdb.WithCallTimeoutResult(ctx, ctx.config.SystemDBCallTimeout, func(callCtx context.Context) ([]models.QueueConfig, error) {
+			return ctx.systemDB.ListQueues(callCtx, nil)
+		})
 	}, sysdb.WithRetrierLogger(qr.logger))
 	dbQueues := queuesFromConfigs(dbQueueCfgs)
 	if err != nil {
@@ -731,10 +735,12 @@ func (qr *queueRunner) runQueue(ctx *dbosContext, queue workflowQueue) {
 		partitionKeys := []string{""}
 		if queue.PartitionQueue {
 			partitions, err := sysdb.RetryWithResult(ctx, func() ([]string, error) {
-				return ctx.systemDB.GetQueuePartitions(ctx, sysdb.GetQueuePartitionsInput{
-					QueueName:         queue.Name,
-					AfterPartitionKey: partitionCursor,
-					Limit:             _DEFAULT_DEQUEUE_BATCH_SIZE,
+				return sysdb.WithCallTimeoutResult(ctx, ctx.config.SystemDBCallTimeout, func(callCtx context.Context) ([]string, error) {
+					return ctx.systemDB.GetQueuePartitions(callCtx, sysdb.GetQueuePartitionsInput{
+						QueueName:         queue.Name,
+						AfterPartitionKey: partitionCursor,
+						Limit:             _DEFAULT_DEQUEUE_BATCH_SIZE,
+					})
 				})
 			}, sysdb.WithRetrierLogger(queueLogger))
 			if err != nil {
@@ -964,14 +970,16 @@ func (qr *queueRunner) dequeueWorkflows(ctx *dbosContext, queue workflowQueue, p
 	}
 
 	dequeuedWorkflows, err := sysdb.RetryWithResult(ctx, func() ([]sysdb.DequeuedWorkflow, error) {
-		return ctx.systemDB.DequeueWorkflows(ctx, sysdb.DequeueWorkflowsInput{
-			Queue:                 queue.toConfig(),
-			ExecutorID:            ctx.executorID,
-			ApplicationVersion:    ctx.applicationVersion,
-			QueuePartitionKey:     partitionKey,
-			LocalRunningCount:     localRunningCount,
-			RunnableWorkflowsJSON: qr.runnableWorkflowsJSON,
-			MaxTasks:              batchLimit,
+		return sysdb.WithCallTimeoutResult(ctx, ctx.config.SystemDBCallTimeout, func(callCtx context.Context) ([]sysdb.DequeuedWorkflow, error) {
+			return ctx.systemDB.DequeueWorkflows(callCtx, sysdb.DequeueWorkflowsInput{
+				Queue:                 queue.toConfig(),
+				ExecutorID:            ctx.executorID,
+				ApplicationVersion:    ctx.applicationVersion,
+				QueuePartitionKey:     partitionKey,
+				LocalRunningCount:     localRunningCount,
+				RunnableWorkflowsJSON: qr.runnableWorkflowsJSON,
+				MaxTasks:              batchLimit,
+			})
 		})
 	}, sysdb.WithRetrierLogger(qr.logger))
 

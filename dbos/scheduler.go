@@ -1,6 +1,7 @@
 package dbos
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"math/rand/v2"
@@ -181,7 +182,9 @@ func (c *dbosContext) buildDBScheduleFunc(schedule WorkflowSchedule) ScheduledWo
 
 		// Skip if this tick's workflow already exists. Another executor may have enqueued it.
 		existing, err := sysdb.RetryWithResult(c, func() ([]WorkflowStatus, error) {
-			return c.systemDB.ListWorkflows(c, sysdb.ListWorkflowsDBInput{WorkflowIDs: []string{wfID}})
+			return sysdb.WithCallTimeoutResult(c, c.config.SystemDBCallTimeout, func(callCtx context.Context) ([]WorkflowStatus, error) {
+				return c.systemDB.ListWorkflows(callCtx, sysdb.ListWorkflowsDBInput{WorkflowIDs: []string{wfID}})
+			})
 		}, sysdb.WithRetrierLogger(c.logger))
 		if err != nil {
 			c.logger.Error("failed to check existing scheduled workflow", "schedule", scheduleName, "workflow_id", wfID, "error", err)
@@ -202,7 +205,9 @@ func (c *dbosContext) buildDBScheduleFunc(schedule WorkflowSchedule) ScheduledWo
 		// If lookup fails, leave the version unset: NULL rows are only dequeued by executors on the latest version.
 		var appVersion string
 		latest, err := sysdb.RetryWithResult(c, func() (*VersionInfo, error) {
-			return c.systemDB.GetLatestApplicationVersion(c, nil, scheduleOwner)
+			return sysdb.WithCallTimeoutResult(c, c.config.SystemDBCallTimeout, func(callCtx context.Context) (*VersionInfo, error) {
+				return c.systemDB.GetLatestApplicationVersion(callCtx, nil, scheduleOwner)
+			})
 		}, sysdb.WithRetrierLogger(c.logger))
 		if err != nil {
 			c.logger.Error("failed to fetch latest application version for scheduled workflow", "schedule", scheduleName, "workflow_id", wfID, "error", err)
@@ -228,22 +233,26 @@ func (c *dbosContext) buildDBScheduleFunc(schedule WorkflowSchedule) ScheduledWo
 
 		uncancellableCtx := WithoutCancel(c)
 		if err := sysdb.Retry(c, func() error {
-			tx, err := c.systemDB.Pool().BeginTx(uncancellableCtx, TxOptions{})
-			if err != nil {
-				return fmt.Errorf("failed to begin transaction: %w", err)
-			}
-			defer tx.Rollback(uncancellableCtx)
-			if _, err := c.systemDB.InsertWorkflowStatus(uncancellableCtx, sysdb.InsertWorkflowStatusDBInput{Status: status, Tx: tx}); err != nil {
-				return err
-			}
-			return tx.Commit(uncancellableCtx)
+			return sysdb.WithCallTimeout(uncancellableCtx, c.config.SystemDBCallTimeout, func(callCtx context.Context) error {
+				tx, err := c.systemDB.Pool().BeginTx(callCtx, TxOptions{})
+				if err != nil {
+					return fmt.Errorf("failed to begin transaction: %w", err)
+				}
+				defer tx.Rollback(callCtx)
+				if _, err := c.systemDB.InsertWorkflowStatus(callCtx, sysdb.InsertWorkflowStatusDBInput{Status: status, Tx: tx}); err != nil {
+					return err
+				}
+				return tx.Commit(callCtx)
+			})
 		}, sysdb.WithRetrierLogger(c.logger), sysdb.WithRetryCondition(c.systemDB.Dialect().IsRetryableTransaction)); err != nil {
 			c.logger.Error("failed to enqueue scheduled workflow", "schedule", scheduleName, "workflow_id", wfID, "error", err)
 			return nil, err
 		}
 
 		if err := sysdb.Retry(c, func() error {
-			return c.systemDB.UpdateScheduleLastFiredAt(uncancellableCtx, scheduleName, time.Now())
+			return sysdb.WithCallTimeout(uncancellableCtx, c.config.SystemDBCallTimeout, func(callCtx context.Context) error {
+				return c.systemDB.UpdateScheduleLastFiredAt(callCtx, scheduleName, time.Now())
+			})
 		}, sysdb.WithRetrierLogger(c.logger), sysdb.WithRetryCondition(c.systemDB.Dialect().IsRetryableTransaction)); err != nil {
 			c.logger.Error("failed to update schedule last fired time after retries", "schedule", scheduleName, "error", err)
 		}
@@ -356,10 +365,12 @@ func (c *dbosContext) maybeAutomaticBackfill(sched *WorkflowSchedule) {
 	}
 	c.logger.Info("performing automatic backfill", "schedule", sched.ScheduleName, "start", start, "end", end)
 	if _, err := sysdb.RetryWithResult(c, func() ([]string, error) {
-		return c.systemDB.BackfillSchedule(c, sysdb.BackfillScheduleDBInput{
-			ScheduleName: sched.ScheduleName,
-			StartTime:    start,
-			EndTime:      end,
+		return sysdb.WithCallTimeoutResult(c, c.config.SystemDBCallTimeout, func(callCtx context.Context) ([]string, error) {
+			return c.systemDB.BackfillSchedule(callCtx, sysdb.BackfillScheduleDBInput{
+				ScheduleName: sched.ScheduleName,
+				StartTime:    start,
+				EndTime:      end,
+			})
 		})
 	}, sysdb.WithRetrierLogger(c.logger)); err != nil {
 		c.logger.Error("automatic backfill failed", "schedule", sched.ScheduleName, "error", err)
@@ -374,7 +385,9 @@ func (c *dbosContext) reconcileSchedules() {
 	defer producer.done()
 
 	schedules, err := sysdb.RetryWithResult(c, func() ([]WorkflowSchedule, error) {
-		return c.systemDB.ListSchedules(c, sysdb.ListSchedulesDBInput{})
+		return sysdb.WithCallTimeoutResult(c, c.config.SystemDBCallTimeout, func(callCtx context.Context) ([]WorkflowSchedule, error) {
+			return c.systemDB.ListSchedules(callCtx, sysdb.ListSchedulesDBInput{})
+		})
 	}, sysdb.WithRetrierLogger(c.logger))
 	if err != nil {
 		if c.Err() != nil {

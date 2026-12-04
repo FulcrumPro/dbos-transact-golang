@@ -1,6 +1,8 @@
 package dbos
 
 import (
+	"context"
+
 	"github.com/dbos-inc/dbos-transact-golang/dbos/internal/models"
 	"github.com/dbos-inc/dbos-transact-golang/dbos/internal/sysdb"
 )
@@ -13,7 +15,9 @@ func recoverPendingWorkflows(ctx *dbosContext, executorIDs []string) ([]Workflow
 	}
 	defer lease.done()
 	recoveredIDs, err := sysdb.RetryWithResult(ctx, func() ([]string, error) {
-		return ctx.systemDB.ReenqueueForRecovery(ctx, executorIDs, ctx.applicationVersion, models.InternalQueueName)
+		return sysdb.WithCallTimeoutResult(ctx, ctx.config.SystemDBCallTimeout, func(callCtx context.Context) ([]string, error) {
+			return ctx.systemDB.ReenqueueForRecovery(callCtx, executorIDs, ctx.applicationVersion, models.InternalQueueName)
+		})
 	}, sysdb.WithRetrierLogger(ctx.logger))
 	if err != nil {
 		return nil, err

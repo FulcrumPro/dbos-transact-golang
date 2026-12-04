@@ -482,6 +482,19 @@ func TestSystemDBStartupTimeoutConfig(t *testing.T) {
 	})
 }
 
+func TestSystemDBCallTimeoutConfig(t *testing.T) {
+	config, err := processConfig(&Config{AppName: "test", DatabaseURL: "sqlite::memory:"})
+	require.NoError(t, err)
+	assert.Equal(t, 30*time.Second, config.SystemDBCallTimeout)
+
+	config, err = processConfig(&Config{AppName: "test", DatabaseURL: "sqlite::memory:", SystemDBCallTimeout: 5 * time.Second})
+	require.NoError(t, err)
+	assert.Equal(t, 5*time.Second, config.SystemDBCallTimeout)
+
+	_, err = processConfig(&Config{AppName: "test", DatabaseURL: "sqlite::memory:", SystemDBCallTimeout: -time.Second})
+	require.EqualError(t, err, "systemDBCallTimeout cannot be negative")
+}
+
 func TestSystemDBStartupTimeoutBoundsSQLitePoolWait(t *testing.T) {
 	db, err := sql.Open("sqlite", ":memory:")
 	require.NoError(t, err)

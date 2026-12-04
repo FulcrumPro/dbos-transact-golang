@@ -68,6 +68,7 @@ type Config struct {
 	Serializer                   Serializer[any]       // Custom serializer for encoding/decoding workflow inputs, outputs, and events (defaults to JSON serializer)
 	SchedulerPollingInterval     time.Duration         // controls how often dynamic schedules are reconciled with the database (defaults to 30 seconds)
 	SystemDBStartupTimeout       time.Duration         // Maximum time for system-database connection and migrations (defaults to 2 minutes)
+	SystemDBCallTimeout          time.Duration         // Maximum time for one system-database call the runtime makes on its own behalf: queue polls, status writes, result polls, schedule ticks (defaults to 30 seconds). A call past it is retried on another connection like a broken one.
 	NotificationCoalesceInterval time.Duration         // Controls how often stream-write and set-event notifications are batched
 	MaxConcurrentWorkflows       int                   // Maximum root workflow functions running in this runtime; zero means unlimited
 	ProcessCapExemptQueues       []string              // Queues whose roots do not count toward MaxConcurrentWorkflows; each queue's WorkerConcurrency still applies. Process-local: not persisted, so every runtime sets its own list.
@@ -103,6 +104,9 @@ func processConfig(inputConfig *Config) (*Config, error) {
 	if inputConfig.SystemDBStartupTimeout < 0 {
 		return nil, fmt.Errorf("systemDBStartupTimeout cannot be negative")
 	}
+	if inputConfig.SystemDBCallTimeout < 0 {
+		return nil, fmt.Errorf("systemDBCallTimeout cannot be negative")
+	}
 	if inputConfig.NotificationCoalesceInterval < 0 || (inputConfig.NotificationCoalesceInterval > 0 && inputConfig.NotificationCoalesceInterval < sysdb.MinNotificationCoalesceInterval) {
 		return nil, fmt.Errorf("notificationCoalesceInterval must be at least %s, got %s", sysdb.MinNotificationCoalesceInterval, inputConfig.NotificationCoalesceInterval)
 	}
@@ -127,6 +131,7 @@ func processConfig(inputConfig *Config) (*Config, error) {
 		Serializer:                   inputConfig.Serializer,
 		SchedulerPollingInterval:     inputConfig.SchedulerPollingInterval,
 		SystemDBStartupTimeout:       inputConfig.SystemDBStartupTimeout,
+		SystemDBCallTimeout:          inputConfig.SystemDBCallTimeout,
 		NotificationCoalesceInterval: inputConfig.NotificationCoalesceInterval,
 		MaxConcurrentWorkflows:       inputConfig.MaxConcurrentWorkflows,
 		ProcessCapExemptQueues:       slices.Clone(inputConfig.ProcessCapExemptQueues),
@@ -149,6 +154,9 @@ func processConfig(inputConfig *Config) (*Config, error) {
 	}
 	if dbosConfig.SystemDBStartupTimeout == 0 {
 		dbosConfig.SystemDBStartupTimeout = _DEFAULT_SYSTEM_DB_STARTUP_TIMEOUT
+	}
+	if dbosConfig.SystemDBCallTimeout == 0 {
+		dbosConfig.SystemDBCallTimeout = sysdb.DefaultCallTimeout
 	}
 	if dbosConfig.NotificationCoalesceInterval == 0 {
 		dbosConfig.NotificationCoalesceInterval = sysdb.DefaultNotificationCoalesceInterval
@@ -667,6 +675,7 @@ func NewContext(ctx context.Context, inputConfig Config) (Context, error) {
 		AppName:                      ownerAppName,
 		ConnectionAppName:            config.AppName,
 		NotificationCoalesceInterval: config.NotificationCoalesceInterval,
+		CallTimeout:                  config.SystemDBCallTimeout,
 		EncodeScheduledInput: func(ctx context.Context, scheduledTime time.Time, scheduleContext json.RawMessage) (*string, string, error) {
 			ser := resolveEncoder(ctx)
 			encoded, err := ser.Encode(ScheduledWorkflowInput{
