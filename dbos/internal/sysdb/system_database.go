@@ -1245,6 +1245,14 @@ type InsertWorkflowResult struct {
 	// was moved to CANCELLED (a repeat dequeue of a run-once row) or ERROR (a
 	// run-once registration dequeued a row without the marker).
 	RunOnceRefused bool
+
+	// The stored row as this call left it, for describing the execution about
+	// to start: a dequeue or recovery reports the original enqueue, not this call.
+	CreatedAt        time.Time
+	Priority         int
+	DelayUntil       time.Time // zero unless enqueued with a delay
+	ParentWorkflowID string
+	Attributes       map[string]any // nil when the row has none or they do not decode
 }
 
 type InsertWorkflowStatusDBInput struct {
@@ -1394,12 +1402,17 @@ func (s *SysDB) InsertWorkflowStatus(ctx context.Context, input InsertWorkflowSt
                 WHEN EXCLUDED.status IN ($31, $32) THEN workflow_status.executor_id
                 ELSE EXCLUDED.executor_id
             END
-        RETURNING recovery_attempts, status, name, queue_name, queue_partition_key, workflow_timeout_ms, workflow_deadline_epoch_ms, owner_xid, %s`, s.dialect.SchemaPrefix(s.schema), s.runOnceMarkedSQL())
+        RETURNING recovery_attempts, status, name, queue_name, queue_partition_key, workflow_timeout_ms, workflow_deadline_epoch_ms, owner_xid, %s,
+            created_at, priority, delay_until_epoch_ms, parent_workflow_id, attributes`, s.dialect.SchemaPrefix(s.schema), s.runOnceMarkedSQL())
 
 	var result InsertWorkflowResult
 	var timeoutMSResult *int64
 	var workflowDeadlineEpochMS *int64
 	var ownerXIDReturn *string
+	var createdAtMS int64
+	var delayUntilMS *int64
+	var parentIDReturn *string
+	var attributesReturn *string
 
 	// Marshal authenticated roles (slice of strings) to JSON for TEXT column
 	authenticatedRoles, err := json.Marshal(input.Status.AuthenticatedRoles)
@@ -1462,7 +1475,24 @@ func (s *SysDB) InsertWorkflowStatus(ctx context.Context, input InsertWorkflowSt
 		&workflowDeadlineEpochMS,
 		&ownerXIDReturn,
 		&result.RunOnce,
+		&createdAtMS,
+		&result.Priority,
+		&delayUntilMS,
+		&parentIDReturn,
+		&attributesReturn,
 	)
+	result.CreatedAt = time.UnixMilli(createdAtMS)
+	if delayUntilMS != nil {
+		result.DelayUntil = time.UnixMilli(*delayUntilMS)
+	}
+	if parentIDReturn != nil {
+		result.ParentWorkflowID = *parentIDReturn
+	}
+	if attributesReturn != nil && len(*attributesReturn) > 0 {
+		if json.Unmarshal([]byte(*attributesReturn), &result.Attributes) != nil {
+			result.Attributes = nil
+		}
+	}
 	if ownerXIDReturn != nil {
 		result.OwnerXID = *ownerXIDReturn
 	}

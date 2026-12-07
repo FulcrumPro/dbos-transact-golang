@@ -205,6 +205,7 @@ type setupDBOSOptions struct {
 	processCapExemptQueues   []string
 	databaseURL              string // share another test's database (sqlite URLs are per-*testing.T otherwise)
 	appName                  string // application name (defaults to "test-app")
+	workflowRunHook          WorkflowRunHook
 }
 
 /* Test database setup */
@@ -233,6 +234,7 @@ func setupDBOS(t *testing.T, opts setupDBOSOptions) Context {
 		SchedulerPollingInterval: opts.schedulerPollingInterval,
 		MaxConcurrentWorkflows:   opts.maxConcurrentWorkflows,
 		ProcessCapExemptQueues:   opts.processCapExemptQueues,
+		WorkflowRunHook:          opts.workflowRunHook,
 	}
 
 	dbosCtx, err := NewContext(context.Background(), config)

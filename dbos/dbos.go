@@ -70,6 +70,7 @@ type Config struct {
 	SystemDBStartupTimeout       time.Duration         // Maximum time for system-database connection and migrations (defaults to 2 minutes)
 	NotificationCoalesceInterval time.Duration         // Controls how often stream-write and set-event notifications are batched
 	MaxConcurrentWorkflows       int                   // Maximum root workflow functions running in this runtime; zero means unlimited
+	WorkflowRunHook              WorkflowRunHook       // Called around every execution of a workflow body (optional); see WorkflowRunHook
 	ProcessCapExemptQueues       []string              // Queues whose roots do not count toward MaxConcurrentWorkflows; each queue's WorkerConcurrency still applies. Process-local: not persisted, so every runtime sets its own list.
 	namelessOwner                bool                  // Act for no specific application: write unclaimed rows, matches all. Used by clients without an AppName.
 	isClient                     bool                  // Client handle: runs no workflows, so enqueues leave the version unset by default.
@@ -130,6 +131,7 @@ func processConfig(inputConfig *Config) (*Config, error) {
 		NotificationCoalesceInterval: inputConfig.NotificationCoalesceInterval,
 		MaxConcurrentWorkflows:       inputConfig.MaxConcurrentWorkflows,
 		ProcessCapExemptQueues:       slices.Clone(inputConfig.ProcessCapExemptQueues),
+		WorkflowRunHook:              inputConfig.WorkflowRunHook,
 		namelessOwner:                inputConfig.namelessOwner,
 		isClient:                     inputConfig.isClient,
 	}

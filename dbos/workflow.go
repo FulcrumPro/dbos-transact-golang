@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"math"
 	"reflect"
 	"runtime"
@@ -1623,6 +1624,23 @@ func (c *dbosContext) RunWorkflow(_ Context, fn WorkflowFunc, input any, opts ..
 		return earlyReturnPollingHandle, nil
 	}
 
+	runInfo := WorkflowRunInfo{
+		ID:               workflowID,
+		Name:             insertStatusResult.Name,
+		Priority:         insertStatusResult.Priority,
+		ParentWorkflowID: insertStatusResult.ParentWorkflowID,
+		CreatedAt:        insertStatusResult.CreatedAt,
+		DelayUntil:       insertStatusResult.DelayUntil,
+		RecoveryAttempts: insertStatusResult.Attempts,
+		Attributes:       insertStatusResult.Attributes,
+	}
+	if insertStatusResult.QueueName != nil {
+		runInfo.QueueName = *insertStatusResult.QueueName
+	}
+	if insertStatusResult.QueuePartitionKey != nil {
+		runInfo.QueuePartitionKey = *insertStatusResult.QueuePartitionKey
+	}
+
 	// Create workflow state to track step execution
 	wfState := &workflowState{
 		workflowID:         workflowID,
@@ -1763,7 +1781,14 @@ func (c *dbosContext) RunWorkflow(_ Context, fn WorkflowFunc, input any, opts ..
 		var result any
 		var err error
 
-		result, err = fn(workflowCtx, input)
+		bodyCtx := workflowCtx
+		endRun := func(error) {}
+		if c.config != nil && c.config.WorkflowRunHook != nil {
+			hookCtx, end := c.config.WorkflowRunHook(workflowCtx, runInfo)
+			bodyCtx, endRun = From(workflowCtx, hookCtx), end
+		}
+		result, err = fn(bodyCtx, input)
+		endRun(err)
 
 		// A drain or shutdown gate can reject new child work after this execution
 		// started. End only the local run and leave its PENDING row recoverable;
@@ -2000,6 +2025,19 @@ func WithEnqueueApplicationName(name string) EnqueueOption {
 // JSON-serializable, and can be searched with WithFilterAttributes on Postgres.
 func WithEnqueueAttributes(attributes map[string]any) EnqueueOption {
 	return func(opts *enqueueOptions) {
+		opts.attributes = attributes
+	}
+}
+
+// WithEnqueueAttribute sets one attribute of the enqueued workflow, keeping
+// the others. Unlike WithEnqueueAttributes, it composes with the options before
+// it, so an option that adds bookkeeping (a trace context, say) can go last
+// without dropping a caller's attributes. The caller's map is not modified.
+func WithEnqueueAttribute(key string, value any) EnqueueOption {
+	return func(opts *enqueueOptions) {
+		attributes := make(map[string]any, len(opts.attributes)+1)
+		maps.Copy(attributes, opts.attributes)
+		attributes[key] = value
 		opts.attributes = attributes
 	}
 }
